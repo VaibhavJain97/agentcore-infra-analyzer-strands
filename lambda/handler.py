@@ -23,10 +23,19 @@ AGENT_RUNTIME_QUALIFIER = os.environ.get("AGENT_RUNTIME_QUALIFIER", "DEFAULT")
 _agentcore = boto3.client("bedrock-agentcore")
 
 # Which dimension key identifies the underlying resource, per metric namespace.
+# NOTE: "EBS volume disk utilization" (filesystem % used) is NOT a native AWS/EBS
+# metric - AWS/EBS only has device-level metrics (VolumeReadBytes, BurstBalance,
+# VolumeQueueLength, etc), none of which know the filesystem's used %. That number
+# comes from the CloudWatch Agent's `disk_used_percent` metric, published under the
+# "CWAgent" namespace and dimensioned by the *instance* (InstanceId/device/path),
+# not the volume. If your alarm is actually a CWAgent disk_used_percent alarm,
+# resource_type comes back "ec2_instance" here, not "ebs_volume" - that's correct,
+# just make sure the EC2 instance (not the volume) carries the Repo/ProjectKey tags.
 _RESOURCE_DIMENSION_BY_NAMESPACE = {
     "AWS/EBS": ("ebs_volume", "VolumeId"),
     "AWS/EC2": ("ec2_instance", "InstanceId"),
     "AWS/RDS": ("rds_instance", "DBInstanceIdentifier"),
+    "CWAgent": ("ec2_instance", "InstanceId"),
 }
 
 

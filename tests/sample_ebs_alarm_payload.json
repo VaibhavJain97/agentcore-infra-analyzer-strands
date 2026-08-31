@@ -1,0 +1,14 @@
+{
+  "alarm_name": "checkout-service-disk-utilization-high",
+  "alarm_description": "Root volume disk utilization above 90% for 5 minutes (CloudWatch Agent disk_used_percent)",
+  "state": "ALARM",
+  "region": "us-east-1",
+  "account_id": "123456789012",
+  "resource_type": "ec2_instance",
+  "resource_id": "i-0123456789abcdef0",
+  "metric_namespace": "CWAgent",
+  "metric_name": "disk_used_percent",
+  "threshold": 90.0,
+  "ritm_number": null,
+  "raw_event": {}
+}

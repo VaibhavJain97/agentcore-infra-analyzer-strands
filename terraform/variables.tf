@@ -35,12 +35,15 @@ variable "pr_agent_model_id" {
 }
 
 variable "snow_instance_url" {
-  type = string
+  description = "Leave empty to disable RITM integration entirely (e.g. for local/dev testing) - the orchestrator skips all RITM steps when unset."
+  type        = string
+  default     = ""
 }
 
 variable "snow_auth_secret_arn" {
-  description = "Secrets Manager secret ARN containing {\"username\",\"password\"} or {\"token\"} for ServiceNow."
+  description = "Secrets Manager secret ARN containing {\"username\",\"password\"} or {\"token\"} for ServiceNow. Leave empty along with snow_instance_url to disable RITM."
   type        = string
+  default     = ""
 }
 
 variable "git_provider" {

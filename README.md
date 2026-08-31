@@ -141,9 +141,86 @@ for a first-time deploy either `terraform apply -target=aws_ecr_repository.orche
 first, or push a placeholder tag before the full apply, then re-push the real
 image afterward.
 
-## Local testing
+## Testing end-to-end without ServiceNow
 
-Each agent module exposes a plain function (`run_triage`, `run_remediation`,
-`run_pr_agent`, `handle_alarm`) that can be called directly in a Python REPL
-with `AWS_REGION`/credentials set locally, without going through AgentCore —
-useful for iterating on prompts before a full container build.
+RITM integration is opt-in: leave `SNOW_INSTANCE_URL`/`SNOW_AUTH_SECRET_ID`
+(or the Terraform vars `snow_instance_url`/`snow_auth_secret_arn`) unset and
+`config.RITM_ENABLED` is `False` — the orchestrator's system prompt and tool
+list drop every RITM step entirely (no crash, no placeholder ticket calls),
+and the final `CaseOutcome.ritm_number` comes back `"N/A"`. Everything else —
+triage, repo resolution, remediation, PR creation, SNS — works exactly the
+same. You still need `GIT_TOKEN_SECRET_ID` (a real PAT in Secrets Manager)
+since the remediation/PR agents need to actually clone and push.
+
+Three tiers, cheapest/fastest first:
+
+**1. In-process, no Docker, no AgentCore.** Calls `handle_alarm()` directly
+with your local AWS credentials — the fastest loop for iterating on prompts:
+
+```bash
+export AWS_REGION=us-east-1
+export GIT_TOKEN_SECRET_ID=arn:aws:secretsmanager:us-east-1:<acct>:secret:git-token
+export REPO_TAG_KEY=Repo GIT_DEFAULT_BASE_BRANCH=main
+# SNOW_* left unset -> RITM skipped. SNS_TOPIC_ARN left unset -> SNS publish no-ops.
+cd src && PYTHONPATH=. python ../tests/local_invoke.py ../tests/sample_ebs_alarm_payload.json
+```
+
+Before running this for real, tag a real EC2 instance (`Repo` = your test
+repo's clone URL) and point `tests/sample_ebs_alarm_payload.json`'s
+`resource_id` at it — the triage agent will call live CloudWatch/EC2 APIs
+for that instance. See the note at the top of `lambda/handler.py`: an "EBS
+volume disk utilization" alarm in practice is almost always the CloudWatch
+Agent's `disk_used_percent` metric under the `CWAgent` namespace, keyed to
+the *instance* (not the volume) — that's what the sample payload models.
+
+**2. Docker container, no AgentCore/Terraform yet.** Confirms the container
+itself (the `bedrock_agentcore` HTTP entrypoint, port 8080) works before
+involving AWS deploy machinery:
+
+```bash
+docker buildx build --platform linux/arm64 -t sre-orchestrator:local --load .
+docker run --rm -p 8080:8080 \
+  -e AWS_REGION -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
+  -e GIT_TOKEN_SECRET_ID=arn:aws:secretsmanager:... \
+  sre-orchestrator:local
+# in another shell:
+curl -s -X POST localhost:8080/invocations \
+  -H 'Content-Type: application/json' \
+  -d @tests/sample_ebs_alarm_payload.json | jq .
+```
+
+(Passing AWS creds through env vars like this is fine for a local smoke test;
+the real deployment uses the execution role instead — nothing to change in
+code either way.)
+
+**3. Full deploy — real alarm through EventBridge/Lambda/AgentCore.** This is
+what your question is really asking about, and yes, it's the whole point of
+this repo:
+
+```bash
+# push the image (see Deploy section above), then:
+cd terraform
+terraform apply \
+  -var="git_token_secret_arn=arn:aws:secretsmanager:...:secret:git-token" \
+  -var="snow_instance_url=" -var="snow_auth_secret_arn="   # explicit empty = RITM off
+```
+
+Then either wait for a real disk-utilization alarm, or fire one on demand
+without waiting for real disk pressure:
+
+```bash
+aws cloudwatch set-alarm-state \
+  --alarm-name checkout-service-disk-utilization-high \
+  --state-value ALARM \
+  --state-reason "manual test trigger"
+```
+
+That flips the alarm to ALARM state, EventBridge fires the rule, Lambda
+normalizes the event and calls `invoke_agent_runtime`, and you can watch it
+end-to-end in CloudWatch Logs for both the Lambda and the AgentCore Runtime.
+If a PR actually gets opened against your test repo, that's the pipeline
+working — merge/close it like any other test PR when you're done.
+
+Each agent module also exposes a plain function (`run_triage`,
+`run_remediation`, `run_pr_agent`) individually callable the same way as
+`handle_alarm` above, if you want to test one stage in isolation.

@@ -50,9 +50,9 @@ data "aws_iam_policy_document" "agentcore_execution" {
   }
 
   statement {
-    sid       = "Secrets"
-    actions   = ["secretsmanager:GetSecretValue"]
-    resources = [var.snow_auth_secret_arn, var.git_token_secret_arn]
+    sid     = "Secrets"
+    actions = ["secretsmanager:GetSecretValue"]
+    resources = compact([var.snow_auth_secret_arn, var.git_token_secret_arn])
   }
 
   statement {

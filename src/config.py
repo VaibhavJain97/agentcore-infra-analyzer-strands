@@ -39,6 +39,9 @@ class Settings:
     # --- ServiceNow ---
     SNOW_INSTANCE_URL: str = _env("SNOW_INSTANCE_URL")  # e.g. https://yourcompany.service-now.com
     SNOW_AUTH_SECRET_ID: str = _env("SNOW_AUTH_SECRET_ID")  # Secrets Manager secret id -> {"username","password"} or {"token"}
+    # RITM integration is opt-in: leave both of the above unset (e.g. for local/dev
+    # testing) and the orchestrator skips every RITM step instead of failing.
+    RITM_ENABLED: bool = bool(SNOW_INSTANCE_URL and SNOW_AUTH_SECRET_ID)
 
     # --- SNS ---
     SNS_TOPIC_ARN: str = _env("SNS_TOPIC_ARN")
