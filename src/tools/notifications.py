@@ -3,8 +3,6 @@ from strands import tool
 
 from config import settings
 
-_sns = boto3.client("sns", region_name=settings.AWS_REGION)
-
 
 @tool
 def publish_sns_notification(subject: str, message: str) -> dict:
@@ -21,7 +19,7 @@ def publish_sns_notification(subject: str, message: str) -> dict:
     """
     if not settings.SNS_TOPIC_ARN:
         return {"published": False, "reason": "SNS_TOPIC_ARN is not configured"}
-    resp = _sns.publish(
+    resp = boto3.client("sns", region_name=settings.AWS_REGION).publish(
         TopicArn=settings.SNS_TOPIC_ARN,
         Subject=subject[:100],
         Message=message,

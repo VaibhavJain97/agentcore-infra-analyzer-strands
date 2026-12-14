@@ -1,0 +1,130 @@
+# Manual: build + push the image, deploy the stack, then run the live E2E test
+# (real alarm -> EventBridge -> Lambda -> AgentCore -> Bedrock -> PR).
+#
+# One-time setup (Settings -> Secrets and variables -> Actions):
+#   secrets.AWS_ROLE_ARN         IAM role trusted for GitHub OIDC from this repo
+#   secrets.E2E_GITHUB_TOKEN     PAT with contents+pull-requests write on the demo repo
+#   vars.AWS_REGION              e.g. us-east-1
+#   vars.TF_STATE_BUCKET         S3 bucket for Terraform state
+#   vars.GIT_TOKEN_SECRET_ARN    Secrets Manager secret {"token": "..."} the agent uses
+#   vars.DEMO_REPO               owner/name of your demo-service copy (see e2e/README.md)
+#   vars.ALARM_NAME_PREFIX       optional; only alarms with this prefix trigger the agent
+name: Deploy + live E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_e2e:
+        description: Run the live E2E test after deploying
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  TF_IN_AUTOMATION: "1"
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    outputs:
+      runtime_id: ${{ steps.out.outputs.runtime_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Terraform init (S3 state)
+        working-directory: terraform
+        run: |
+          printf 'terraform {\n  backend "s3" {}\n}\n' > backend_override.tf
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=sre-infra-analyzer/main.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}"
+
+      - name: Create ECR repo (first deploy)
+        working-directory: terraform
+        run: terraform apply -input=false -auto-approve -target=aws_ecr_repository.orchestrator -var="git_token_secret_arn=${{ vars.GIT_TOKEN_SECRET_ARN }}"
+
+      - name: Build + push arm64 image
+        id: image
+        run: |
+          repo=$(terraform -chdir=terraform output -raw ecr_repository_url)
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${repo%%/*}"
+          docker buildx build --platform linux/arm64 -t "$repo:${GITHUB_SHA}" --push .
+
+      - name: Terraform apply
+        working-directory: terraform
+        run: |
+          terraform apply -input=false -auto-approve \
+            -var="image_tag=${GITHUB_SHA}" \
+            -var="git_token_secret_arn=${{ vars.GIT_TOKEN_SECRET_ARN }}" \
+            -var="cloudwatch_alarm_name_prefix=${{ vars.ALARM_NAME_PREFIX }}"
+
+      - id: out
+        run: echo "runtime_id=$(terraform -chdir=terraform output -raw agent_runtime_id)" >> "$GITHUB_OUTPUT"
+
+  e2e:
+    if: inputs.run_e2e
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install boto3 requests
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Reset demo repo to the buggy baseline
+        env:
+          TOKEN: ${{ secrets.E2E_GITHUB_TOKEN }}
+        run: e2e/push_demo_repo.sh "https://x-access-token:${TOKEN}@github.com/${{ vars.DEMO_REPO }}.git"
+
+      - name: Deploy E2E fixture (tagged instance + alarm)
+        id: fixture
+        working-directory: e2e/fixture
+        run: |
+          printf 'terraform {\n  backend "s3" {}\n}\n' > backend_override.tf
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=sre-infra-analyzer/e2e-fixture.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}"
+          terraform apply -input=false -auto-approve \
+            -var="aws_region=${{ vars.AWS_REGION }}" \
+            -var="demo_repo_url=https://github.com/${{ vars.DEMO_REPO }}.git" \
+            -var="alarm_name_prefix=${{ vars.ALARM_NAME_PREFIX || 'sre-e2e-' }}"
+          echo "alarm_name=$(terraform output -raw alarm_name)" >> "$GITHUB_OUTPUT"
+
+      - name: Fire the alarm and wait for the PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.E2E_GITHUB_TOKEN }}
+        run: |
+          python e2e/run_live_e2e.py \
+            --alarm-name "${{ steps.fixture.outputs.alarm_name }}" \
+            --repo "${{ vars.DEMO_REPO }}" \
+            --runtime-id "${{ needs.deploy.outputs.runtime_id }}" \
+            --region "${{ vars.AWS_REGION }}" \
+            --close-pr

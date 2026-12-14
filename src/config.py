@@ -50,6 +50,7 @@ class Settings:
     GIT_PROVIDER: str = _env("GIT_PROVIDER", "github")  # github | gitlab | bitbucket | codecommit
     GIT_TOKEN_SECRET_ID: str = _env("GIT_TOKEN_SECRET_ID")  # Secrets Manager secret id -> {"token": "..."}
     GIT_DEFAULT_BASE_BRANCH: str = _env("GIT_DEFAULT_BASE_BRANCH", "main")
+    GITHUB_API_URL: str = _env("GITHUB_API_URL", "https://api.github.com")  # GitHub Enterprise: https://ghe.example.com/api/v3
     WORKDIR_ROOT: str = _env("WORKDIR_ROOT", "/tmp/remediation-workspace")
 
     # --- Repo resolution ---

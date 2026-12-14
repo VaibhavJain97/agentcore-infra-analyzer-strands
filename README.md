@@ -32,11 +32,24 @@ touched first and after every stage, and the PR step happens "via" the SRE
 agent, not as a direct handoff from remediation.
 
 **No code-search tool exists anywhere in this codebase.** The remediation
-agent gets generic primitives (`shell`, `file_read`, `file_write`, `editor`
-from `strands-agents-tools`, plus `clone_repository`/`create_remediation_branch`/
+agent gets generic primitives (`shell`, `read`, `write`, `edit` from
+`strands.vended_tools`, plus `clone_repository`/`create_remediation_branch`/
 `commit_and_push` here) and a strong system prompt telling it to explore the
 repo itself — the same way a human engineer would after `git clone`. Locating
 the code is the model's job, not a tool's.
+
+## Guardrails (enforced in code, not just in prompts)
+
+| Risk | Guard |
+|---|---|
+| Triage agent changes infrastructure | `tools/aws_readonly.py` only allows Describe/Get/List calls on an allow-list of services and blocks reads that return secrets (instance passwords, user data). The IAM role is read-only as a second layer. |
+| Agent pushes to `main` | `commit_and_push` refuses any branch that isn't the `auto-remediation/...` branch it created. |
+| Git token leaks to the agent | The token is used only for the clone/push network calls; the workspace's `.git/config` never contains it, so the agent's `shell` can't read it or push by itself. |
+| Model claims a fix it didn't make | `run_remediation` reports branch, commit and files from git's own record of the push. No push means `changes_made=false` and no PR. |
+| PR opened on the wrong branch | The PR agent only writes the title and body; code opens the PR on the branch that was actually pushed, with a mandatory "requires human review" footer. |
+| Build junk in the PR | `__pycache__`, `.pyc`, `node_modules`, `.venv` etc. are never staged. |
+| Duplicate runs | The Lambda uses the EventBridge event id as the runtime session id, and the runtime ignores an event id it has already accepted. |
+| Lambda timeout | The runtime accepts the case and runs it in the background (AgentCore async task), so the Lambda returns in seconds. |
 
 ## Repo layout
 
@@ -49,16 +62,21 @@ src/
     sre_orchestrator.py     # the only agent invoked externally
     triage_agent.py         # AWS DevOps root-cause investigation
     remediation_agent.py    # clones repo, LLM-driven code fix
-    pr_agent.py              # writes PR description, opens the PR
+    pr_agent.py              # writes PR title/description; code opens the PR
+    models.py                # Bedrock model per role + structured-output helper
   tools/
     servicenow.py            # get_ritm / create_ritm / add_ritm_work_note
     notifications.py         # publish_sns_notification
     repo_resolver.py         # resource tags -> repo_url/project_key
     git_ops.py                # clone / branch / commit+push
-    pull_request.py           # GitHub PR creation (swap for GitLab/CodeCommit)
+    pull_request.py           # GitHub / GHE PR creation (add GitLab/CodeCommit here)
+    aws_readonly.py           # aws_read: read-only AWS calls for triage (enforced allow-list)
 lambda/handler.py            # EventBridge -> invoke_agent_runtime
-Dockerfile                    # arm64 image for AgentCore Runtime
+Dockerfile                    # AgentCore Runtime image (build for linux/arm64)
 terraform/                    # ECR, IAM, AgentCore runtime, Lambda, EventBridge, SNS
+tests/                        # offline suite: unit tests + full pipeline with a scripted LLM
+e2e/                          # live E2E: demo target repo, fixture (instance + alarm), runner
+.github/workflows/            # ci.yml (every push) and deploy-and-e2e.yml (manual)
 ```
 
 ## How remediation finds "its" repo
@@ -87,140 +105,110 @@ All read from `src/config.py`; set them via the AgentCore Runtime's
 | `SNOW_INSTANCE_URL`, `SNOW_AUTH_SECRET_ID` | ServiceNow instance + Secrets Manager secret (`{"username","password"}` or `{"token"}`) |
 | `SNS_TOPIC_ARN` | Ops notification topic |
 | `GIT_PROVIDER`, `GIT_TOKEN_SECRET_ID`, `GIT_DEFAULT_BASE_BRANCH` | Git provider + PAT secret (`{"token": "..."}`) |
+| `GITHUB_API_URL` | `https://api.github.com` by default; for GitHub Enterprise Server use `https://<host>/api/v3` |
 | `REPO_TAG_KEY`, `PROJECT_KEY_TAG_KEY`, `PROJECT_REPO_TABLE` | Repo resolution knobs |
 
-## Things you must confirm/adapt before this runs for real
+## Testing
+
+There are three levels. Run them in order: each one needs more setup than
+the last, and each catches problems the previous one can't.
+
+| Level | What it proves | Needs | Time |
+|---|---|---|---|
+| 1. Offline suite (`make test`) | All the wiring: agents-as-tools, tool schemas, real git clone/branch/push, PR API call, SNS, RITM notes, the guardrails above | Nothing (no AWS, no Bedrock, no GitHub) | ~15 s |
+| 2. Local container (`make run-local`) | The container starts and the real models do sensible triage/remediation | AWS credentials with Bedrock access | minutes |
+| 3. Live E2E (`e2e/`) | The whole deployed system: alarm → EventBridge → Lambda → AgentCore → PR | A deployed stack | ~10–20 min |
+
+### 1. Offline suite
+
+```bash
+make setup
+make test
+```
+
+`tests/test_pipeline_offline.py` runs the **real** orchestrator and
+specialist agents with **real** tools. AWS is mocked with moto, the "remote"
+repo is a local bare git repo seeded from `e2e/demo-service`, the GitHub and
+ServiceNow APIs are mocked, and the LLM is replaced by a scripted model
+(`tests/fakes.py`). The scripted model makes the same tool calls a good model
+would, so the scenarios check what the *system* does with them:
+
+- alarm → triage → fix pushed to `auto-remediation/...` → PR opened → SNS sent, and `main` untouched
+- triage says "no code change" → no remediation, status `triaged_no_action`
+- the model *claims* it made a change without pushing → no PR, `changes_made=false`
+- RITM enabled → ticket created and a work note after every stage
+
+CI (`.github/workflows/ci.yml`) runs this on every push, plus `terraform validate`
+and an arm64 image build with a container smoke test.
+
+### 2. Local container, real models
+
+```bash
+export AWS_REGION=us-east-1 GIT_TOKEN_SECRET_ID=arn:aws:secretsmanager:...:secret:git-token
+make run-local          # terminal 1
+make invoke-local       # terminal 2: sends tests/sample_ebs_alarm_payload.json with "sync": true
+```
+
+Point `resource_id` in the sample payload at a real EC2 instance tagged
+`Repo=<your demo repo URL>`. Leave `SNOW_*` unset to skip ServiceNow, and
+`SNS_TOPIC_ARN` unset to skip SNS. `python tests/local_invoke.py` does the
+same in-process, without Docker.
+
+### 3. Live E2E
+
+See [`e2e/README.md`](e2e/README.md). In short: push the demo service to a
+test repo, deploy the stack, deploy the fixture (one tagged `t4g.nano` and an
+alarm), then:
+
+```bash
+python e2e/run_live_e2e.py --alarm-name sre-e2e-demo-service-disk-utilization-high \
+  --repo you/sre-agent-demo-service --runtime-id $(terraform -chdir=terraform output -raw agent_runtime_id) --close-pr
+```
+
+It forces the alarm into ALARM, waits for the runtime's `CASE_OUTCOME` log
+line and the PR, then checks that the PR actually adds log rotation to
+`app/logging_config.py`, contains no build artifacts, targets `main` and
+carries the review footer. It exits 0 on pass and 1 on fail. The
+`deploy-and-e2e.yml` workflow does all of this from GitHub Actions.
+
+## Before running it for real
 
 1. **Bedrock model IDs.** The defaults in `config.py`/`variables.tf` are
-   placeholders — Bedrock's model catalog IDs (including cross-region
-   inference-profile prefixes like `us.anthropic....`) are managed by AWS
-   independently of the Anthropic API and change over time. Run
-   `aws bedrock list-inference-profiles` / `list-foundation-models` in your
-   account/region and use the real current IDs.
-2. **`aws_bedrockagentcore_agent_runtime` Terraform schema.** This resource
-   is brand new; I could not reach the Terraform Registry from this sandbox
-   to verify the exact argument/block names. `terraform/agentcore_runtime.tf`
-   has a comment with the `terraform providers schema` command to check this
-   against your pinned provider version before `apply` — expect to adjust
-   block nesting. If your `aws` provider version doesn't have it yet, the
-   `awscc` provider's `awscc_bedrockagentcore_runtime` (tracks the
-   CloudFormation schema) is the fallback.
-3. **`boto3` `bedrock-agentcore` `invoke_agent_runtime` call** in
-   `lambda/handler.py` — same caveat, it's a new data-plane API; verify
-   parameter names against your installed `boto3` version.
-4. **PR provider.** `tools/pull_request.py` only implements GitHub. Add a
-   branch for GitLab/Bitbucket/CodeCommit if that's what `Repo` tags point to.
-5. **`shell` tool has real write power.** The remediation agent's system
-   prompt tells it to use `shell` read-only and `file_write`/`editor` for
-   changes, but that's a prompt convention, not a hard boundary — the actual
-   safety net is the AgentCore session container's isolation plus mandatory
-   human PR review before merge. Don't grant this role broader AWS
-   permissions than the read-only ones in `iam.tf`.
-6. **ServiceNow / git secrets** must exist in Secrets Manager before deploy;
-   their ARNs are required Terraform variables (`snow_auth_secret_arn`,
-   `git_token_secret_arn`).
+   examples. Check which IDs your account can use with
+   `aws bedrock list-inference-profiles`, and enable model access in the
+   Bedrock console.
+2. **PR provider.** `tools/pull_request.py` implements GitHub and GitHub
+   Enterprise. Add GitLab/Bitbucket/CodeCommit there if your `Repo` tags point
+   elsewhere.
+3. **`shell` can still write files.** The guards above stop it from pushing or
+   reading the token, but it runs inside the AgentCore session container. Keep
+   the execution role read-only (as in `iam.tf`), and keep human review
+   mandatory on remediation PRs (branch protection on `main`).
+4. **Secrets.** The git token secret (and ServiceNow secret, if used) must
+   exist in Secrets Manager before deploy. Use a fine-grained token limited to
+   the repos the agent may fix, with `contents` and `pull_requests` write.
+5. **Scope.** Set `cloudwatch_alarm_name_prefix` so only alarms you've opted in
+   trigger the agent.
 
 ## Deploy
 
 ```bash
-# 1. Build & push the image (must be linux/arm64)
-aws ecr get-login-password --region <region> | docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com
-docker buildx build --platform linux/arm64 -t <account>.dkr.ecr.<region>.amazonaws.com/sre-infra-analyzer-orchestrator:latest --push .
+# 1. Create the ECR repo, then build & push the image (must be linux/arm64)
+cd terraform && terraform init
+terraform apply -target=aws_ecr_repository.orchestrator -var="git_token_secret_arn=arn:aws:secretsmanager:...:secret:git-token"
+REPO=$(terraform output -raw ecr_repository_url); cd ..
+aws ecr get-login-password | docker login --username AWS --password-stdin ${REPO%%/*}
+docker buildx build --platform linux/arm64 -t $REPO:v1 --push .
 
-# 2. Deploy infra
-cd terraform
-terraform init
-terraform apply \
-  -var="snow_instance_url=https://yourco.service-now.com" \
-  -var="snow_auth_secret_arn=arn:aws:secretsmanager:...:secret:snow-creds" \
-  -var="git_token_secret_arn=arn:aws:secretsmanager:...:secret:git-token"
-```
-
-Note the ECR repo (`ecr_repository_url` output) is created by Terraform, so
-for a first-time deploy either `terraform apply -target=aws_ecr_repository.orchestrator`
-first, or push a placeholder tag before the full apply, then re-push the real
-image afterward.
-
-## Testing end-to-end without ServiceNow
-
-RITM integration is opt-in: leave `SNOW_INSTANCE_URL`/`SNOW_AUTH_SECRET_ID`
-(or the Terraform vars `snow_instance_url`/`snow_auth_secret_arn`) unset and
-`config.RITM_ENABLED` is `False` — the orchestrator's system prompt and tool
-list drop every RITM step entirely (no crash, no placeholder ticket calls),
-and the final `CaseOutcome.ritm_number` comes back `"N/A"`. Everything else —
-triage, repo resolution, remediation, PR creation, SNS — works exactly the
-same. You still need `GIT_TOKEN_SECRET_ID` (a real PAT in Secrets Manager)
-since the remediation/PR agents need to actually clone and push.
-
-Three tiers, cheapest/fastest first:
-
-**1. In-process, no Docker, no AgentCore.** Calls `handle_alarm()` directly
-with your local AWS credentials — the fastest loop for iterating on prompts:
-
-```bash
-export AWS_REGION=us-east-1
-export GIT_TOKEN_SECRET_ID=arn:aws:secretsmanager:us-east-1:<acct>:secret:git-token
-export REPO_TAG_KEY=Repo GIT_DEFAULT_BASE_BRANCH=main
-# SNOW_* left unset -> RITM skipped. SNS_TOPIC_ARN left unset -> SNS publish no-ops.
-cd src && PYTHONPATH=. python ../tests/local_invoke.py ../tests/sample_ebs_alarm_payload.json
-```
-
-Before running this for real, tag a real EC2 instance (`Repo` = your test
-repo's clone URL) and point `tests/sample_ebs_alarm_payload.json`'s
-`resource_id` at it — the triage agent will call live CloudWatch/EC2 APIs
-for that instance. See the note at the top of `lambda/handler.py`: an "EBS
-volume disk utilization" alarm in practice is almost always the CloudWatch
-Agent's `disk_used_percent` metric under the `CWAgent` namespace, keyed to
-the *instance* (not the volume) — that's what the sample payload models.
-
-**2. Docker container, no AgentCore/Terraform yet.** Confirms the container
-itself (the `bedrock_agentcore` HTTP entrypoint, port 8080) works before
-involving AWS deploy machinery:
-
-```bash
-docker buildx build --platform linux/arm64 -t sre-orchestrator:local --load .
-docker run --rm -p 8080:8080 \
-  -e AWS_REGION -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
-  -e GIT_TOKEN_SECRET_ID=arn:aws:secretsmanager:... \
-  sre-orchestrator:local
-# in another shell:
-curl -s -X POST localhost:8080/invocations \
-  -H 'Content-Type: application/json' \
-  -d @tests/sample_ebs_alarm_payload.json | jq .
-```
-
-(Passing AWS creds through env vars like this is fine for a local smoke test;
-the real deployment uses the execution role instead — nothing to change in
-code either way.)
-
-**3. Full deploy — real alarm through EventBridge/Lambda/AgentCore.** This is
-what your question is really asking about, and yes, it's the whole point of
-this repo:
-
-```bash
-# push the image (see Deploy section above), then:
+# 2. Deploy everything
 cd terraform
 terraform apply \
+  -var="image_tag=v1" \
   -var="git_token_secret_arn=arn:aws:secretsmanager:...:secret:git-token" \
-  -var="snow_instance_url=" -var="snow_auth_secret_arn="   # explicit empty = RITM off
+  -var="cloudwatch_alarm_name_prefix=sre-e2e-"
+# optional ServiceNow: -var="snow_instance_url=https://yourco.service-now.com" -var="snow_auth_secret_arn=..."
 ```
 
-Then either wait for a real disk-utilization alarm, or fire one on demand
-without waiting for real disk pressure:
-
-```bash
-aws cloudwatch set-alarm-state \
-  --alarm-name checkout-service-disk-utilization-high \
-  --state-value ALARM \
-  --state-reason "manual test trigger"
-```
-
-That flips the alarm to ALARM state, EventBridge fires the rule, Lambda
-normalizes the event and calls `invoke_agent_runtime`, and you can watch it
-end-to-end in CloudWatch Logs for both the Lambda and the AgentCore Runtime.
-If a PR actually gets opened against your test repo, that's the pipeline
-working — merge/close it like any other test PR when you're done.
-
-Each agent module also exposes a plain function (`run_triage`,
-`run_remediation`, `run_pr_agent`) individually callable the same way as
-`handle_alarm` above, if you want to test one stage in isolation.
+RITM integration is opt-in: with `snow_instance_url`/`snow_auth_secret_arn`
+unset, the orchestrator never sees the RITM tools and reports `ritm_number`
+as `"N/A"`.

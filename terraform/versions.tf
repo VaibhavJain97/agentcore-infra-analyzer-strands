@@ -3,11 +3,10 @@ terraform {
 
   required_providers {
     aws = {
-      source  = "hashicorp/aws"
-      # aws_bedrockagentcore_agent_runtime is very new - pin to a version you've
-      # actually verified has it (run `terraform providers schema -json | grep
-      # bedrockagentcore` after `terraform init` to confirm before first apply).
-      version = ">= 5.70.0"
+      source = "hashicorp/aws"
+      # Validated (terraform validate) against 6.75.0, which has
+      # aws_bedrockagentcore_agent_runtime with the arguments used here.
+      version = ">= 6.75.0, < 7.0.0"
     }
     archive = {
       source  = "hashicorp/archive"

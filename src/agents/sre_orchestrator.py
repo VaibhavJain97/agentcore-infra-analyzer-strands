@@ -5,8 +5,9 @@ wrapped as a tool, per the "agents as tools" pattern) and the RITM/SNS/repo
 tools, and it is the only agent that talks to any of them. Specialists always
 report back through the orchestrator; they never call each other.
 """
-from strands import Agent, tool
+from strands import Agent
 
+from agents.models import get_model, run_structured
 from agents.pr_agent import run_pr_agent
 from agents.remediation_agent import run_remediation
 from agents.triage_agent import run_triage
@@ -109,21 +110,19 @@ def _build_agent() -> Agent:
         tools = [get_ritm, create_ritm, add_ritm_work_note, *tools]
 
     return Agent(
-        model=settings.ORCHESTRATOR_MODEL_ID,
+        model=get_model("orchestrator"),
         system_prompt=_system_prompt(),
         tools=tools,
+        callback_handler=None,
     )
 
 
 def handle_alarm(alarm_payload: dict) -> dict:
     """Entry point called by the AgentCore Runtime handler for every invocation."""
     alarm = AlarmPayload.model_validate(alarm_payload)
-    agent = _build_agent()
-
     prompt = (
         "A CloudWatch alarm fired. Run the full incident-response pipeline "
         f"for it now.\n\nAlarm payload:\n{alarm.model_dump_json(indent=2)}"
     )
 
-    outcome: CaseOutcome = agent.structured_output(CaseOutcome, prompt)
-    return outcome.model_dump()
+    return run_structured(_build_agent(), prompt, CaseOutcome).model_dump()

@@ -6,25 +6,25 @@ like any other tool in the agents-as-tools pattern - the orchestrator never
 sees this agent's internal reasoning or tool calls, only its final structured
 result.
 
-Investigation is entirely LLM-driven: `use_aws` is a *generic* boto3 caller,
-not a "find the root cause" API - the model decides which AWS read APIs to
+Investigation is entirely LLM-driven: `aws_read` is a generic read-only boto3
+caller, not a "find the root cause" API - the model decides which AWS read APIs to
 call (CloudWatch alarm history, metric statistics, EC2/EBS describe calls,
 Logs Insights) and in what order, the same way a human on-call engineer would.
 """
 from strands import Agent, tool
-from strands_tools import use_aws
 
-from config import settings
+from agents.models import get_model, run_structured
 from schemas import AlarmPayload, TriageResult
+from tools.aws_readonly import aws_read
 
 SYSTEM_PROMPT = """\
 You are an AWS DevOps triage engineer investigating a CloudWatch alarm.
 
-You have one tool, `use_aws`, which can call any read-only boto3 API
+You have one tool, `aws_read`, which can call read-only boto3 APIs
 (CloudWatch: describe_alarms, describe_alarm_history, get_metric_statistics,
 get_metric_data; EC2: describe_instances, describe_volumes, describe_instance_status;
 Logs: filter_log_events, describe_log_groups; RDS: describe_db_instances, etc).
-You are only granted read-only IAM permissions - do not attempt writes.
+Write operations are rejected by the tool and by IAM - do not attempt them.
 
 Investigate like an experienced on-call engineer:
 1. Pull the alarm's recent history and the metric's recent datapoints to see
@@ -50,9 +50,10 @@ complete. Do not ask the user questions - this runs unattended.
 
 def _build_agent() -> Agent:
     return Agent(
-        model=settings.TRIAGE_MODEL_ID,
+        model=get_model("triage"),
         system_prompt=SYSTEM_PROMPT,
-        tools=[use_aws],
+        tools=[aws_read],
+        callback_handler=None,
     )
 
 
@@ -69,12 +70,9 @@ def run_triage(alarm_payload: dict) -> dict:
         code_change_required, recommended_fix, confidence.
     """
     alarm = AlarmPayload.model_validate(alarm_payload)
-    agent = _build_agent()
-
     prompt = (
         "Investigate this CloudWatch alarm and return a TriageResult.\n\n"
         f"Alarm payload:\n{alarm.model_dump_json(indent=2)}"
     )
 
-    result: TriageResult = agent.structured_output(TriageResult, prompt)
-    return result.model_dump()
+    return run_structured(_build_agent(), prompt, TriageResult).model_dump()

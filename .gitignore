@@ -1,6 +1,10 @@
 __pycache__/
 *.pyc
 .venv/
+.pytest_cache/
+.ruff_cache/
 terraform/build/
-terraform/.terraform/
-terraform/*.tfstate*
+**/.terraform/
+*.tfstate*
+backend_override.tf
+.terraform.lock.hcl

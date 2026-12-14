@@ -4,7 +4,7 @@ Every agent-as-tool function takes/returns plain dicts (Bedrock tool I/O is
 JSON), but we validate through these pydantic models at the boundary so a
 malformed LLM response fails loudly instead of propagating silently.
 """
-from typing import Literal, Optional
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -13,19 +13,23 @@ class AlarmPayload(BaseModel):
     """Normalized shape of the EventBridge event the Lambda hands to the orchestrator."""
 
     alarm_name: str
-    alarm_description: Optional[str] = None
+    alarm_description: str | None = None
     state: str
     region: str
     account_id: str
     resource_type: Literal["ec2_instance", "ebs_volume", "rds_instance", "other"] = "other"
     resource_id: str
-    metric_namespace: Optional[str] = None
-    metric_name: Optional[str] = None
-    threshold: Optional[float] = None
-    ritm_number: Optional[str] = Field(
+    metric_namespace: str | None = None
+    metric_name: str | None = None
+    threshold: float | None = None
+    ritm_number: str | None = Field(
         default=None,
         description="RITM already opened upstream (e.g. by a monitoring/ITSM integration). "
         "If absent, the orchestrator creates one as its first step.",
+    )
+    event_id: str | None = Field(
+        default=None,
+        description="EventBridge event id; used to ignore duplicate deliveries of the same alarm event.",
     )
     raw_event: dict = Field(default_factory=dict)
 
@@ -44,18 +48,18 @@ class RemediationResult(BaseModel):
     changes_made: bool
     summary: str
     repo_url: str
-    branch_name: Optional[str] = None
+    branch_name: str | None = None
     base_branch: str
     files_changed: list[str] = Field(default_factory=list)
-    commit_sha: Optional[str] = None
-    notes: Optional[str] = None
+    commit_sha: str | None = None
+    notes: str | None = None
 
 
 class PRResult(BaseModel):
     pr_created: bool
-    pr_url: Optional[str] = None
-    pr_number: Optional[int] = None
-    reason_skipped: Optional[str] = None
+    pr_url: str | None = None
+    pr_number: int | None = None
+    reason_skipped: str | None = None
 
 
 class CaseOutcome(BaseModel):
@@ -64,6 +68,6 @@ class CaseOutcome(BaseModel):
     ritm_number: str
     alarm_name: str
     triage: TriageResult
-    remediation: Optional[RemediationResult] = None
-    pull_request: Optional[PRResult] = None
+    remediation: RemediationResult | None = None
+    pull_request: PRResult | None = None
     status: Literal["resolved", "remediated_pending_review", "triaged_no_action", "failed"]

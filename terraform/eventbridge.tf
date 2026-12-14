@@ -5,11 +5,10 @@ resource "aws_cloudwatch_event_rule" "alarm_state_change" {
   event_pattern = jsonencode({
     source      = ["aws.cloudwatch"]
     detail-type = ["CloudWatch Alarm State Change"]
-    detail = {
-      state = { value = ["ALARM"] }
-      # Narrow further once you have specific alarms wired up, e.g.:
-      # alarmName = [{ prefix = var.cloudwatch_alarm_name_prefix }]
-    }
+    detail = merge(
+      { state = { value = ["ALARM"] } },
+      { for k, v in { alarmName = [{ prefix = var.cloudwatch_alarm_name_prefix }] } : k => v if var.cloudwatch_alarm_name_prefix != "" }
+    )
   })
 
   tags = var.tags

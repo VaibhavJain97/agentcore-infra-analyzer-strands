@@ -13,3 +13,8 @@ output "lambda_function_name" {
 output "sns_topic_arn" {
   value = aws_sns_topic.ops_alerts.arn
 }
+
+output "agent_runtime_id" {
+  description = "Used by e2e/run_live_e2e.py to find the runtime's CloudWatch log group."
+  value       = aws_bedrockagentcore_agent_runtime.orchestrator.agent_runtime_id
+}

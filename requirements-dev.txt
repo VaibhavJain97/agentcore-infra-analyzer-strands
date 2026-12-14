@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest>=8
+moto[ec2,sns,secretsmanager,dynamodb,cloudwatch,logs]>=5
+responses>=0.25
+ruff>=0.6

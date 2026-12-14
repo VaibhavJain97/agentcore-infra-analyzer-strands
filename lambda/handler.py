@@ -3,24 +3,28 @@ EventBridge target for "CloudWatch Alarm State Change" events. Normalizes the
 raw event into the AlarmPayload shape the orchestrator expects and invokes the
 AgentCore Runtime.
 
-boto3's bedrock-agentcore data-plane client (`invoke_agent_runtime`) is a very
-new API - confirm the exact operation/parameter names against the boto3
-version pinned in this Lambda's dependencies before relying on this in prod.
+The runtime accepts the case and runs it in the background, so this Lambda
+returns in seconds. The EventBridge event id doubles as the runtime session id:
+if Lambda's async retry re-delivers the same event, it reaches the same
+session, which ignores the duplicate instead of opening a second PR.
 """
 import json
 import logging
 import os
-import uuid
 
 import boto3
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
-AGENT_RUNTIME_ARN = os.environ["AGENT_RUNTIME_ARN"]
-AGENT_RUNTIME_QUALIFIER = os.environ.get("AGENT_RUNTIME_QUALIFIER", "DEFAULT")
+_agentcore = None
 
-_agentcore = boto3.client("bedrock-agentcore")
+
+def _client():
+    global _agentcore
+    if _agentcore is None:
+        _agentcore = boto3.client("bedrock-agentcore")
+    return _agentcore
 
 # Which dimension key identifies the underlying resource, per metric namespace.
 # NOTE: "EBS volume disk utilization" (filesystem % used) is NOT a native AWS/EBS
@@ -70,21 +74,32 @@ def _normalize_event(event: dict) -> dict:
         "metric_namespace": namespace,
         "metric_name": metric.get("name"),
         "ritm_number": None,  # set this if an upstream ITSM integration already opened one
+        "event_id": event.get("id"),
         "raw_event": event,
     }
+
+
+def session_id_for(event: dict) -> str:
+    """Deterministic per-event session id (AgentCore requires 33-256 chars)."""
+    return f"sre-alarm-{event.get('id') or 'manual'}".ljust(33, "0")
 
 
 def handler(event: dict, context) -> dict:
     logger.info("EventBridge event: %s", json.dumps(event))
     alarm_payload = _normalize_event(event)
+    if alarm_payload["state"] != "ALARM":
+        logger.info("Ignoring state %s for %s", alarm_payload["state"], alarm_payload["alarm_name"])
+        return {"statusCode": 200, "body": json.dumps({"status": "ignored_not_alarm"})}
 
-    response = _agentcore.invoke_agent_runtime(
-        agentRuntimeArn=AGENT_RUNTIME_ARN,
-        qualifier=AGENT_RUNTIME_QUALIFIER,
-        runtimeSessionId=str(uuid.uuid4()),
+    response = _client().invoke_agent_runtime(
+        agentRuntimeArn=os.environ["AGENT_RUNTIME_ARN"],
+        qualifier=os.environ.get("AGENT_RUNTIME_QUALIFIER", "DEFAULT"),
+        runtimeSessionId=session_id_for(event),
+        contentType="application/json",
+        accept="application/json",
         payload=json.dumps(alarm_payload).encode("utf-8"),
     )
 
-    body = response["response"].read()
+    body = response["response"].read().decode("utf-8")
     logger.info("Orchestrator response: %s", body)
-    return {"statusCode": 200, "body": body.decode("utf-8")}
+    return {"statusCode": 200, "body": body}

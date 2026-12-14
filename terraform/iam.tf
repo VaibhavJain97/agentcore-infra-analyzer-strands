@@ -33,25 +33,40 @@ data "aws_iam_policy_document" "agentcore_execution" {
 
   statement {
     sid = "ReadOnlyTriageAws"
+    # Matches the services tools/aws_readonly.py allows. That tool also blocks
+    # non-read operations in code; this is the second, independent layer.
     actions = [
       "cloudwatch:DescribeAlarms",
       "cloudwatch:DescribeAlarmHistory",
       "cloudwatch:GetMetricStatistics",
       "cloudwatch:GetMetricData",
+      "cloudwatch:ListMetrics",
       "ec2:DescribeInstances",
       "ec2:DescribeInstanceStatus",
       "ec2:DescribeVolumes",
+      "ec2:DescribeVolumeStatus",
       "ec2:DescribeTags",
       "rds:DescribeDBInstances",
+      "rds:DescribeEvents",
       "logs:DescribeLogGroups",
+      "logs:DescribeLogStreams",
       "logs:FilterLogEvents",
+      "logs:StartQuery",
+      "logs:GetQueryResults",
+      "autoscaling:DescribeAutoScalingGroups",
+      "autoscaling:DescribeScalingActivities",
+      "elasticloadbalancing:DescribeTargetHealth",
+      "elasticloadbalancing:DescribeTargetGroups",
+      "ecs:DescribeServices",
+      "ecs:DescribeTasks",
+      "ecs:ListTasks",
     ]
     resources = ["*"]
   }
 
   statement {
-    sid     = "Secrets"
-    actions = ["secretsmanager:GetSecretValue"]
+    sid       = "Secrets"
+    actions   = ["secretsmanager:GetSecretValue"]
     resources = compact([var.snow_auth_secret_arn, var.git_token_secret_arn])
   }
 

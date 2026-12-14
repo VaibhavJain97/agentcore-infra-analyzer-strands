@@ -56,6 +56,12 @@ variable "git_token_secret_arn" {
   type        = string
 }
 
+variable "github_api_url" {
+  description = "GitHub API base URL. For GitHub Enterprise Server use https://<host>/api/v3."
+  type        = string
+  default     = "https://api.github.com"
+}
+
 variable "git_default_base_branch" {
   type    = string
   default = "main"

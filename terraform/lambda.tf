@@ -5,11 +5,13 @@ data "archive_file" "lambda_trigger" {
 }
 
 resource "aws_lambda_function" "trigger" {
-  function_name    = "${var.project_name}-trigger"
-  role             = aws_iam_role.lambda_trigger.arn
-  handler          = "handler.handler"
-  runtime          = "python3.12"
-  timeout          = 30
+  function_name = "${var.project_name}-trigger"
+  role          = aws_iam_role.lambda_trigger.arn
+  handler       = "handler.handler"
+  runtime       = "python3.12"
+  # The runtime accepts the case and works in the background, so this only waits
+  # for the hand-off (cold start of the runtime session included).
+  timeout          = 120
   filename         = data.archive_file.lambda_trigger.output_path
   source_code_hash = data.archive_file.lambda_trigger.output_base64sha256
 
@@ -29,4 +31,12 @@ resource "aws_lambda_permission" "allow_eventbridge" {
   function_name = aws_lambda_function.trigger.function_name
   principal     = "events.amazonaws.com"
   source_arn    = aws_cloudwatch_event_rule.alarm_state_change.arn
+}
+
+# EventBridge invokes Lambda asynchronously. Retries reuse the same EventBridge
+# event id -> same runtime session id, and the runtime ignores the duplicate.
+resource "aws_lambda_function_event_invoke_config" "trigger" {
+  function_name                = aws_lambda_function.trigger.function_name
+  maximum_retry_attempts       = 2
+  maximum_event_age_in_seconds = 3600
 }
